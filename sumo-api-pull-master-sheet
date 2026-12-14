@@ -1,0 +1,1169 @@
+const SPREADSHEET_ID = "REDACTED";
+const TIMEZONE = "America/New_York";
+
+// --------------------------------------------------
+// GET TOURNAMENT IDS TO CHECK
+// --------------------------------------------------
+
+function getBashoCandidates(today) {
+
+  const year = Number(
+    Utilities.formatDate(today, TIMEZONE, "yyyy")
+  );
+
+  const month = Number(
+    Utilities.formatDate(today, TIMEZONE, "MM")
+  );
+
+  // Determine the current or preceding odd-numbered month.
+  const baseMonth = month % 2 === 0
+    ? month - 1
+    : month;
+
+  // Check the previous, current, and next tournaments.
+  const candidates = [];
+
+  [-2, 0, 2].forEach(offset => {
+
+    const date = new Date(
+      Date.UTC(year, baseMonth - 1 + offset, 1)
+    );
+
+    const bashoYear = date.getUTCFullYear();
+    const bashoMonth = date.getUTCMonth() + 1;
+
+    const bashoId =
+      `${bashoYear}${String(bashoMonth).padStart(2, "0")}`;
+
+    candidates.push(bashoId);
+
+  });
+
+  return candidates;
+
+}
+
+
+// --------------------------------------------------
+// GET TOURNAMENT INFORMATION
+// --------------------------------------------------
+
+function getBashoData(bashoId) {
+
+  const url =
+    `https://www.sumo-api.com/api/basho/${bashoId}`;
+
+  const response = UrlFetchApp.fetch(url, {
+    muteHttpExceptions: true
+  });
+
+  if (response.getResponseCode() !== 200) {
+    Logger.log(`Basho ${bashoId} is not available.`);
+    return null;
+  }
+
+  return JSON.parse(response.getContentText());
+
+}
+
+function fillMakuuchiRoster(bashoId) {
+
+  if (!bashoId) {
+    throw new Error("A basho ID must be provided.");
+  }
+
+  // Build the API URL.
+  const url = `https://www.sumo-api.com/api/basho/${bashoId}/banzuke/Makuuchi`;
+
+  // Request the tournament ranking data.
+  const response = UrlFetchApp.fetch(url);
+
+  // Convert JSON into a JavaScript object.
+  const data = JSON.parse(response.getContentText());
+
+  // Combine East and West wrestlers and sort by rankValue.
+  const wrestlers = [
+    ...(data.east || []),
+    ...(data.west || [])
+  ].sort((a, b) => a.rankValue - b.rankValue);
+
+  // Stop if no wrestlers were found.
+  if (wrestlers.length === 0) {
+    throw new Error("No Makuuchi wrestlers found.");
+  }
+
+  // Get the Banzuke sheet.
+  const sheet = SpreadsheetApp
+    .getActiveSpreadsheet()
+    .getSheetByName("Banzuke");
+
+  // Convert full rank names into abbreviations.
+  function abbreviateRank(rank) {
+
+    const prefixes = {
+      "Yokozuna": "Y",
+      "Ozeki": "O",
+      "Sekiwake": "S",
+      "Komusubi": "K",
+      "Maegashira": "M"
+    };
+
+    const match = rank.match(
+      /^(Yokozuna|Ozeki|Sekiwake|Komusubi|Maegashira)\s+(\d+)\s+(East|West)$/i
+    );
+
+    if (!match) return rank;
+
+    const prefix = prefixes[match[1]];
+    const number = match[2];
+    const side = match[3].toLowerCase() === "east" ? "e" : "w";
+
+    return prefix + number + side;
+  }
+
+  // Clear previous roster in columns A and B.
+  sheet.getRange("A2:B43").clearContent();
+
+  // Extract abbreviated ranks and English names.
+  const roster = wrestlers.map(w => [
+    abbreviateRank(w.rank),
+    w.shikonaEn
+  ]);
+
+  // Write ranks to column A and names to column B.
+  sheet.getRange(2, 1, roster.length, 2)
+    .setValues(roster);
+}
+
+
+function fillMakuuchiDailyResults(bashoId) {
+  // --------------------------------------------------
+  // TOURNAMENT SETTINGS
+  // --------------------------------------------------
+
+  if (!bashoId) {
+    throw new Error("A basho ID must be provided.");
+  }
+
+  const today = new Date();
+  const timezone = TIMEZONE;
+
+  const startRow = 2;
+
+  // --------------------------------------------------
+  // RETRIEVE BANZUKE
+  // --------------------------------------------------
+
+  const banzukeUrl =
+    `https://www.sumo-api.com/api/basho/${bashoId}/banzuke/Makuuchi`;
+
+  const banzukeResponse = UrlFetchApp.fetch(banzukeUrl);
+  const data = JSON.parse(banzukeResponse.getContentText());
+
+  const wrestlers = [
+    ...(data.east || []),
+    ...(data.west || [])
+  ].sort((a, b) => a.rankValue - b.rankValue);
+
+  if (!wrestlers.length) {
+    throw new Error("No Makuuchi wrestlers found.");
+  }
+
+  const sheet = SpreadsheetApp
+    .getActiveSpreadsheet()
+    .getSheetByName("Torikumi");
+
+  if (!sheet) {
+    throw new Error("Torikumi sheet not found.");
+  }
+
+  // --------------------------------------------------
+  // DETERMINE CURRENT TOURNAMENT DAY
+  // --------------------------------------------------
+
+  const bashoResponse = UrlFetchApp.fetch(
+    `https://www.sumo-api.com/api/basho/${bashoId}`
+  );
+
+  const bashoData = JSON.parse(
+    bashoResponse.getContentText()
+  );
+
+  if (!bashoData.startDate) {
+    throw new Error("Could not retrieve basho start date.");
+  }
+
+  const todayString = Utilities.formatDate(
+    today, timezone, "yyyy-MM-dd"
+  );
+
+  const startDateString =
+    bashoData.startDate.substring(0, 10);
+
+  const todayDate = new Date(todayString + "T00:00:00Z");
+  const bashoStart = new Date(startDateString + "T00:00:00Z");
+
+  const currentDay = Math.min(
+    15,
+    Math.max(
+      0,
+      Math.floor(
+        (todayDate - bashoStart) / 86400000
+      ) + 1
+    )
+  );
+
+  // --------------------------------------------------
+  // INITIALIZE WRESTLER DATA
+  // --------------------------------------------------
+
+  const wrestlerIds = new Set();
+  const dailyResults = new Map();
+  const dailyMatchResults = new Map();
+  const playoffWins = new Map();
+
+  const names = [];
+  const results = [];
+  const playoffTotals = [];
+  const winTotals = [];
+  const lossTotals = [];
+
+  wrestlers.forEach(wrestler => {
+
+    const id = String(
+      wrestler.rikishiID ??
+      wrestler.rikishi_id ??
+      wrestler.rikishiId
+    );
+
+    wrestlerIds.add(id);
+
+    playoffWins.set(id, 0);
+
+    dailyResults.set(id, Array(15).fill(""));
+
+  });
+
+  // --------------------------------------------------
+  // PROCESS DAILY TORIKUMI
+  // --------------------------------------------------
+
+  const kyujoFromDay = new Map();
+
+  for (let day = 1; day <= currentDay; day++) {
+
+    const url =
+      `https://www.sumo-api.com/api/basho/${bashoId}/torikumi/Makuuchi/${day}`;
+
+    const response = UrlFetchApp.fetch(
+      url,
+      { muteHttpExceptions: true }
+    );
+
+    if (response.getResponseCode() === 404) {
+      continue;
+    }
+
+    if (response.getResponseCode() !== 200) {
+      throw new Error(
+        `Torikumi error on Day ${day}`
+      );
+    }
+
+    const data = JSON.parse(response.getContentText());
+
+    const matches =
+      data.torikumi ||
+      data.matches ||
+      [];
+
+    const dayResults = new Map();
+
+    matches.forEach(match => {
+
+      const eastId = String(match.eastId ?? "");
+      const westId = String(match.westId ?? "");
+
+      const winnerId =
+        match.winnerId == null
+          ? null
+          : String(match.winnerId);
+
+      const kimarite = String(
+        match.kimarite || ""
+      ).toLowerCase();
+
+      // Only process completed matches.
+      if (winnerId === null) {
+        return;
+      }
+
+      // ------------------------------------------------
+      // REGULAR WIN
+      // ------------------------------------------------
+
+      if (wrestlerIds.has(winnerId)) {
+        dayResults.set(winnerId, 1);
+      }
+
+      // ------------------------------------------------
+      // FUSENSHO
+      // ------------------------------------------------
+
+      if (
+        kimarite === "fusen" ||
+        kimarite === "fusensho"
+      ) {
+
+        // Winner gets 1.
+        if (wrestlerIds.has(winnerId)) {
+          dayResults.set(winnerId, 1);
+        }
+
+        // Opponent gets 0.
+        if (
+          eastId === winnerId &&
+          wrestlerIds.has(westId)
+        ) {
+          dayResults.set(westId, 0);
+
+          if (!kyujoFromDay.has(westId)) {
+            kyujoFromDay.set(westId, day);
+          }
+        }
+
+        if (
+          westId === winnerId &&
+          wrestlerIds.has(eastId)
+        ) {
+          dayResults.set(eastId, 0);
+
+          if (!kyujoFromDay.has(eastId)) {
+            kyujoFromDay.set(eastId, day);
+          }
+        }
+
+      } else {
+
+        // Regular opponent loss.
+        if (eastId === winnerId) {
+          if (wrestlerIds.has(westId)) {
+            dayResults.set(westId, 0);
+          }
+        }
+
+        if (westId === winnerId) {
+          if (wrestlerIds.has(eastId)) {
+            dayResults.set(eastId, 0);
+          }
+        }
+
+      }
+
+    });
+
+    dailyMatchResults.set(day, dayResults);
+
+  }
+
+  // --------------------------------------------------
+  // IDENTIFY KYUJO FROM BANZUKE RECORD
+  // --------------------------------------------------
+
+  wrestlers.forEach(wrestler => {
+
+    const id = String(
+      wrestler.rikishiID ??
+      wrestler.rikishi_id ??
+      wrestler.rikishiId
+    );
+
+    const record = wrestler.record || [];
+
+    record.forEach((bout, index) => {
+
+      if (index >= 15) return;
+
+      const status = String(
+        bout.result ??
+        bout.status ??
+        ""
+      ).toLowerCase();
+
+      if (
+        status.includes("kyujo") ||
+        status.includes("absent") ||
+        status.includes("withdrawn") ||
+        status.includes("fusenpai")
+      ) {
+
+        if (!kyujoFromDay.has(id)) {
+          kyujoFromDay.set(id, index + 1);
+        }
+
+      }
+
+    });
+
+  });
+
+  // --------------------------------------------------
+  // APPLY RESULTS TO EACH WRESTLER
+  // --------------------------------------------------
+
+  wrestlers.forEach(wrestler => {
+
+    const id = String(
+      wrestler.rikishiID ??
+      wrestler.rikishi_id ??
+      wrestler.rikishiId
+    );
+
+    names.push([wrestler.shikonaEn]);
+
+    const wrestlerResults = dailyResults.get(id);
+
+    // Regular banzuke results.
+    (wrestler.record || []).forEach((bout, index) => {
+
+      if (index >= currentDay || index >= 15) {
+        return;
+      }
+
+      if (bout.result === "win") {
+        wrestlerResults[index] = 1;
+      } else if (bout.result === "loss") {
+        wrestlerResults[index] = 0;
+      }
+
+    });
+
+    // Apply actual match results, including Fusensho.
+    for (let day = 1; day <= currentDay; day++) {
+
+      const matchResults =
+        dailyMatchResults.get(day);
+
+      if (matchResults && matchResults.has(id)) {
+        wrestlerResults[day - 1] =
+          matchResults.get(id);
+      }
+
+    }
+
+    // ------------------------------------------------
+    // KYUJO FIX:
+    // Only apply zeros when there is no actual
+    // completed match result for that day.
+    // This allows wrestlers to return after Kyūjō.
+    // ------------------------------------------------
+
+    const withdrawalDay = kyujoFromDay.get(id);
+
+    if (withdrawalDay !== undefined) {
+
+      for (
+        let day = withdrawalDay;
+        day <= currentDay;
+        day++
+      ) {
+
+        const matchResults =
+          dailyMatchResults.get(day);
+
+        // Do not overwrite an actual match result.
+        if (
+          !matchResults ||
+          !matchResults.has(id)
+        ) {
+          wrestlerResults[day - 1] = 0;
+        }
+
+      }
+
+    }
+
+    // ------------------------------------------------
+    // COUNT WINS AND LOSSES
+    // ------------------------------------------------
+
+    const wins = wrestlerResults.filter(
+      value => value === 1
+    ).length;
+
+    const losses = wrestlerResults.filter(
+      value => value === 0
+    ).length;
+
+    results.push(wrestlerResults);
+
+    playoffTotals.push([
+      playoffWins.get(id) || 0
+    ]);
+
+    winTotals.push([wins]);
+    lossTotals.push([losses]);
+
+  });
+
+  // --------------------------------------------------
+  // RETRIEVE PLAYOFF RESULTS
+  // --------------------------------------------------
+
+  if (currentDay >= 15) {
+
+    for (let day = 16; day <= 20; day++) {
+
+      const url =
+        `https://www.sumo-api.com/api/basho/${bashoId}/torikumi/Makuuchi/${day}`;
+
+      const response = UrlFetchApp.fetch(
+        url,
+        { muteHttpExceptions: true }
+      );
+
+      if (response.getResponseCode() === 404) {
+        continue;
+      }
+
+      if (response.getResponseCode() !== 200) {
+        throw new Error(
+          `Playoff API error on Day ${day}`
+        );
+      }
+
+      const data = JSON.parse(response.getContentText());
+
+      const matches =
+        data.torikumi ||
+        data.matches ||
+        [];
+
+      matches.forEach(match => {
+
+        if (match.winnerId == null) return;
+
+        const id = String(match.winnerId);
+
+        if (playoffWins.has(id)) {
+          playoffWins.set(
+            id,
+            playoffWins.get(id) + 1
+          );
+        }
+
+      });
+
+    }
+
+    // Update playoff totals after retrieving results.
+    playoffTotals.forEach((row, index) => {
+
+      const wrestler = wrestlers[index];
+
+      const id = String(
+        wrestler.rikishiID ??
+        wrestler.rikishi_id ??
+        wrestler.rikishiId
+      );
+
+      row[0] = playoffWins.get(id) || 0;
+
+    });
+
+  }
+
+  // --------------------------------------------------
+  // WRITE TO GOOGLE SHEETS
+  // --------------------------------------------------
+
+  const count = wrestlers.length;
+
+  // sheet.getRange(startRow, 2, count, 1)
+    // .setValues(names);
+
+  sheet.getRange(startRow, 3, count, 15)
+    .setValues(results);
+
+  sheet.getRange(startRow, 18, count, 1)
+    .setValues(playoffTotals);
+
+  sheet.getRange(startRow, 20, count, 1)
+    .setValues(winTotals);
+
+  sheet.getRange(startRow, 22, count, 1)
+    .setValues(lossTotals);
+
+  SpreadsheetApp.flush();
+
+  Logger.log(
+    `Updated ${bashoId}, Day ${currentDay}`
+  );
+
+}
+
+
+function fillMakuuchiPrizes(bashoId) {
+
+  if (!bashoId) {
+    throw new Error("A basho ID must be provided.");
+  }
+
+  // Get the Prize sheet.
+  const sheet = SpreadsheetApp
+    .getActiveSpreadsheet()
+    .getSheetByName("Prize");
+
+  // --------------------------------------------------
+  // RETRIEVE TOURNAMENT INFORMATION
+  // --------------------------------------------------
+
+  const bashoResponse = UrlFetchApp.fetch(
+    `https://www.sumo-api.com/api/basho/${bashoId}`
+  );
+
+  const bashoData = JSON.parse(
+    bashoResponse.getContentText()
+  );
+
+  // Retrieve Makuuchi rankings.
+  const banzukeResponse = UrlFetchApp.fetch(
+    `https://www.sumo-api.com/api/basho/${bashoId}/banzuke/Makuuchi`
+  );
+
+  const banzukeData = JSON.parse(
+    banzukeResponse.getContentText()
+  );
+
+  // Combine East and West wrestlers.
+  const wrestlers = [
+    ...(banzukeData.east || []),
+    ...(banzukeData.west || [])
+  ].sort((a, b) => a.rankValue - b.rankValue);
+
+  if (wrestlers.length === 0) {
+    throw new Error("No Makuuchi wrestlers found.");
+  }
+
+  // --------------------------------------------------
+  // INITIALIZE PRIZE TOTALS
+  // --------------------------------------------------
+
+  const prizes = new Map();
+
+  wrestlers.forEach(wrestler => {
+
+    const id = String(
+      wrestler.rikishiID ??
+      wrestler.rikishi_id ??
+      wrestler.rikishiId
+    );
+
+    prizes.set(id, {
+      championship: "",
+      specialPrize: "",
+      goldStars: ""
+    });
+
+  });
+
+  // --------------------------------------------------
+  // CHAMPIONSHIP AND RUNNER-UP
+  // --------------------------------------------------
+
+  // Retrieve championship winners.
+  const yusho = bashoData.yusho || [];
+
+  yusho.forEach(prize => {
+
+    const id = String(prize.rikishiId);
+
+    if (!prizes.has(id)) return;
+
+    // Check the wrestler's tournament record.
+    const wrestler = wrestlers.find(w => {
+      const wrestlerId = String(
+        w.rikishiID ??
+        w.rikishi_id ??
+        w.rikishiId
+      );
+
+      return wrestlerId === id;
+    });
+
+    const wins = (wrestler.record || []).filter(
+      bout => bout.result === "win"
+    ).length;
+
+    const losses = (wrestler.record || []).filter(
+      bout => bout.result === "loss"
+    ).length;
+
+    // Championship winner receives 4 points for 15-0,
+    // otherwise receives 3 points.
+    prizes.get(id).championship =
+      (wins === 15 && losses === 0) ? 4 : 3;
+
+  });
+
+  // Identify any explicitly recorded Jun-Yusho recipients.
+  // These receive 2 points.
+  yusho.forEach(prize => {
+
+    const type = String(prize.type || "").toLowerCase();
+
+    if (type.includes("jun") || type.includes("runner")) {
+
+      const id = String(prize.rikishiId);
+
+      if (prizes.has(id)) {
+        prizes.get(id).championship = 2;
+      }
+
+    }
+
+  });
+
+  // --------------------------------------------------
+  // SPECIAL PRIZES
+  // --------------------------------------------------
+
+  const specialPrizes = bashoData.specialPrizes || [];
+
+  specialPrizes.forEach(prize => {
+
+    const id = String(prize.rikishiId);
+
+    if (!prizes.has(id)) return;
+
+    prizes.get(id).specialPrize =
+      (Number(prizes.get(id).specialPrize) || 0) + 1;
+
+  });
+
+  // --------------------------------------------------
+  // GOLD STARS (KINBOSHI)
+  // --------------------------------------------------
+
+  for (let day = 1; day <= 15; day++) {
+
+    const torikumiUrl =
+      `https://www.sumo-api.com/api/basho/${bashoId}/torikumi/Makuuchi/${day}`;
+
+    const response = UrlFetchApp.fetch(
+      torikumiUrl,
+      { muteHttpExceptions: true }
+    );
+
+    const statusCode = response.getResponseCode();
+
+    if (statusCode === 404) continue;
+
+    if (statusCode !== 200) {
+      throw new Error(
+        `Torikumi API error on Day ${day}: HTTP ${statusCode}`
+      );
+    }
+
+    const torikumiData = JSON.parse(
+      response.getContentText()
+    );
+
+    const matches =
+      torikumiData.torikumi ||
+      torikumiData.matches ||
+      [];
+
+  matches.forEach(match => {
+
+    // Exclude default victories (fusensho).
+    // A Yokozuna who is kyujo must not generate a gold star.
+    const kimarite = String(match.kimarite || "").toLowerCase();
+
+    if (
+      kimarite.includes("fusen") ||
+      kimarite.includes("不戦")
+    ) {
+      return;
+    }
+
+    const winnerId = String(match.winnerId);
+
+      if (!prizes.has(winnerId)) return;
+
+      let losingRank = "";
+
+      if (Number(match.winnerId) === Number(match.eastId)) {
+        losingRank = match.westRank || "";
+      } else if (Number(match.winnerId) === Number(match.westId)) {
+        losingRank = match.eastRank || "";
+      } else {
+        return;
+      }
+
+      const winner = wrestlers.find(w => {
+        const id = String(
+          w.rikishiID ??
+          w.rikishi_id ??
+          w.rikishiId
+        );
+
+        return id === winnerId;
+      });
+
+      if (!winner) return;
+
+      const winnerRank = String(
+        winner.rank || winner.currentRank || ""
+      );
+
+      if (
+        winnerRank.toLowerCase().includes("maegashira") &&
+        losingRank.toLowerCase().includes("yokozuna")
+      ) {
+
+        prizes.get(winnerId).goldStars =
+          (Number(prizes.get(winnerId).goldStars) || 0) + 1;
+
+      }
+
+    });
+
+  }
+
+  // --------------------------------------------------
+  // CALCULATE RUNNER-UP POINTS
+  // --------------------------------------------------
+
+  const hasExplicitRunnerUp = yusho.some(prize => {
+    const type = String(prize.type || "").toLowerCase();
+    return type.includes("jun") || type.includes("runner");
+  });
+
+  if (!hasExplicitRunnerUp) {
+
+    const championIds = new Set(
+      yusho.map(prize => String(prize.rikishiId))
+    );
+
+    const records = wrestlers.map(wrestler => {
+
+      const id = String(
+        wrestler.rikishiID ??
+        wrestler.rikishi_id ??
+        wrestler.rikishiId
+      );
+
+      const wins = (wrestler.record || []).filter(
+        bout => bout.result === "win"
+      ).length;
+
+      return { id, wins };
+
+    });
+
+    const nonChampions = records.filter(
+      wrestler => !championIds.has(wrestler.id)
+    );
+
+    if (nonChampions.length > 0) {
+
+      const highestWins = Math.max(
+        ...nonChampions.map(w => w.wins)
+      );
+
+      nonChampions.forEach(wrestler => {
+
+        if (wrestler.wins === highestWins) {
+          prizes.get(wrestler.id).championship = 2;
+        }
+
+      });
+
+    }
+
+  }
+
+  // --------------------------------------------------
+  // WRITE RESULTS INTO GOOGLE SHEETS
+  // --------------------------------------------------
+
+  const output = wrestlers.map(wrestler => {
+
+    const id = String(
+      wrestler.rikishiID ??
+      wrestler.rikishi_id ??
+      wrestler.rikishiId
+    );
+
+    const prize = prizes.get(id);
+
+    return [
+      prize.championship,
+      prize.specialPrize,
+      prize.goldStars
+    ];
+
+  });
+
+  sheet.getRange("C2:E100").clearContent();
+
+  sheet.getRange(2, 3, output.length, 3)
+    .setValues(output);
+
+  SpreadsheetApp.flush();
+
+}
+
+
+
+
+function createMakuuchiSchedule() {
+
+  // Get all existing project triggers.
+  const triggers = ScriptApp.getProjectTriggers();
+
+  // Remove existing controller triggers.
+  triggers.forEach(trigger => {
+
+    if (
+      trigger.getHandlerFunction() ===
+      "runMakuuchiScheduledUpdates"
+    ) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+
+  });
+
+  // Create one daily trigger at 8 AM Eastern.
+  ScriptApp.newTrigger("runMakuuchiScheduledUpdates")
+    .timeBased()
+    .everyDays(1)
+    .atHour(8)
+    .inTimezone(TIMEZONE)
+    .create();
+
+}
+
+
+// --------------------------------------------------
+// SCHEDULED UPDATE CONTROLLER
+// --------------------------------------------------
+
+function runMakuuchiScheduledUpdates() {
+
+  // Prevent overlapping executions.
+  const lock = LockService.getScriptLock();
+
+  if (!lock.tryLock(1000)) {
+    Logger.log(
+      "Another Makuuchi update is already running."
+    );
+    return;
+  }
+
+  try {
+
+    // Get today's date in Eastern Time.
+    const todayString = Utilities.formatDate(
+      new Date(),
+      TIMEZONE,
+      "yyyy-MM-dd"
+    );
+
+    // Use UTC midnight for reliable date comparisons.
+    const today = new Date(
+      todayString + "T00:00:00Z"
+    );
+
+    // Find the previous, current, and next tournaments.
+    const bashoCandidates = getBashoCandidates(
+      new Date()
+    );
+
+    // Check each potential tournament.
+    bashoCandidates.forEach(bashoId => {
+
+      Logger.log(`Checking basho ${bashoId}`);
+
+      // Retrieve tournament information.
+      const bashoData = getBashoData(bashoId);
+
+      // Skip tournaments without published dates.
+      if (
+        !bashoData ||
+        !bashoData.startDate ||
+        !bashoData.endDate
+      ) {
+        Logger.log(
+          `Tournament dates unavailable: ${bashoId}`
+        );
+        return;
+      }
+
+      // Extract tournament dates.
+      const startDate = bashoData.startDate.substring(0, 10);
+      const endDate = bashoData.endDate.substring(0, 10);
+
+      const start = new Date(
+        startDate + "T00:00:00Z"
+      );
+
+      const end = new Date(
+        endDate + "T00:00:00Z"
+      );
+
+      // Calculate scheduling boundaries.
+      const rosterStart = new Date(start);
+
+      rosterStart.setUTCDate(
+        rosterStart.getUTCDate() - 14
+      );
+
+      const resultsEnd = new Date(end);
+
+      resultsEnd.setUTCDate(
+        resultsEnd.getUTCDate() + 7
+      );
+
+      // Helper for inclusive date comparisons.
+      const isBetween = (date, from, to) => {
+        return date >= from && date <= to;
+      };
+
+      // -----------------------------------------
+      // UPDATE ROSTER
+      // -----------------------------------------
+
+      if (
+        isBetween(today, rosterStart, start)
+      ) {
+
+        Logger.log(
+          `Updating roster for ${bashoId}`
+        );
+
+        fillMakuuchiRoster(bashoId);
+
+      }
+
+      // -----------------------------------------
+      // UPDATE DAILY RESULTS
+      // -----------------------------------------
+
+      if (
+        isBetween(today, start, resultsEnd)
+      ) {
+
+        Logger.log(
+          `Updating daily results for ${bashoId}`
+        );
+
+        fillMakuuchiDailyResults(bashoId);
+
+      }
+
+      // -----------------------------------------
+      // UPDATE PRIZES
+      // -----------------------------------------
+
+      if (
+        isBetween(today, end, resultsEnd)
+      ) {
+
+        Logger.log(
+          `Updating prizes for ${bashoId}`
+        );
+
+        fillMakuuchiPrizes(bashoId);
+
+      }
+
+    });
+
+  } finally {
+
+    // Always release the lock, even if an update fails.
+    lock.releaseLock();
+
+  }
+
+}
+
+
+function testBashoCandidates() {
+
+  const testDates = [
+    "2026-11-29",
+    "2026-12-15",
+    "2027-01-05",
+    "2027-02-15",
+    "2027-03-01"
+  ];
+
+  testDates.forEach(dateString => {
+
+    const date = new Date(dateString + "T12:00:00Z");
+
+    const candidates = getBashoCandidates(date);
+
+    Logger.log(
+      `${dateString}: ${candidates.join(", ")}`
+    );
+
+  });
+
+}
+
+
+function testBashoAPI() {
+
+  const bashoId = "202611";
+
+  const data = getBashoData(bashoId);
+
+  if (!data) {
+    Logger.log("Tournament not found.");
+    return;
+  }
+
+  Logger.log("Basho ID: " + bashoId);
+  Logger.log("Start date: " + data.startDate);
+  Logger.log("End date: " + data.endDate);
+
+}
+
+function testBanzukeAPI() {
+
+  const bashoId = "202611";
+
+  const url =
+    `https://www.sumo-api.com/api/basho/${bashoId}/banzuke/Makuuchi`;
+
+  const response = UrlFetchApp.fetch(url);
+
+  const data = JSON.parse(response.getContentText());
+
+  Logger.log("East wrestlers: " + (data.east || []).length);
+  Logger.log("West wrestlers: " + (data.west || []).length);
+
+}
+
+function testMakuuchiRoster() {
+  fillMakuuchiRoster("202611");
+}
+
+function testMakuuchiDailyResults() {
+  fillMakuuchiDailyResults("202611");
+}
+
+function testMakuuchiPrizes() {
+  fillMakuuchiPrizes("202611");
+}
+
+function testAll() {
+  const bashoId = "202611"
+  fillMakuuchiRoster(bashoId);
+  fillMakuuchiDailyResults(bashoId);
+  fillMakuuchiPrizes(bashoId);
+}
